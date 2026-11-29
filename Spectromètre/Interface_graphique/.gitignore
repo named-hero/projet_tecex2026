@@ -1,0 +1,9 @@
+# Images de test synthétiques (générées par tests/generer_images_test.py)
+images_test/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

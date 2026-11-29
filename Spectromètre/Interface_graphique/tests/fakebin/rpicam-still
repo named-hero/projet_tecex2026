@@ -1,0 +1,24 @@
+#!/usr/bin/python3.12
+"""Faux rpicam-still pour les tests : ecrit un JPEG et un DNG synthetiques selon la scene du fichier FAKE_SCENE."""
+import json, os, sys
+sys.path.insert(0, os.environ["FAKE_PROJET"]); sys.path.insert(0, os.environ["FAKE_PROJET"] + "/tests")
+import numpy as np
+from PIL import Image
+import synth
+a = sys.argv[1:]
+def opt(n, d=None): return a[a.index(n) + 1] if n in a else d
+out = opt("-o"); exposition = float(opt("--shutter", 10000)); gain = float(opt("--gain", 1))
+open(os.environ["FAKE_LOG"], "a").write(" ".join(a) + "\n")
+sc = json.load(open(os.environ["FAKE_SCENE"]))
+W, H = 2028, 1520
+rng = np.random.default_rng(int.from_bytes(os.urandom(4), "little"))
+modele, p = synth.vrai_modele(W, sens=-1)
+k = exposition * gain / 1e4
+if sc["type"] == "laser":
+    prof, _ = synth.profil_raie(modele, p, sc["lam"], W, hauteur_pic=0.5 * k, decalage_px=0.3 * rng.standard_normal())
+elif sc["type"] == "lampe": prof = synth.profil_lampe(modele, p, W, gain=k)
+elif sc["type"] == "filtre": prof = synth.profil_lampe(modele, p, W, filtre=synth.filtre_bande(sc.get("b0", 480.0), sc.get("b1", 590.0)), gain=k)
+else: prof = np.zeros((W, 3))
+synth.ecrire_dng(synth._bayer(prof, H, W, rng), os.path.splitext(out)[0] + ".dng")
+lin = prof[None, ::1, :] + 0.003 * rng.standard_normal((60, W, 3))
+Image.fromarray(synth.encoder_srgb(lin)).save(out)

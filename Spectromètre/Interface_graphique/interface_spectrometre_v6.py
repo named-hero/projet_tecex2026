@@ -685,7 +685,7 @@ def run_calibration():
             pts.append(calibration.point_laser(sources(r['files']),lam,float(u) if u else None,nom=r['model'].get().strip() or f'Laser {i}',roi_y=roi)); rows.append(r)
         if not pts: raise ValueError('Aucun laser renseigné.')
         for r,p in zip(rows,pts):
-            r['position'].set(f"Position : {p['x0']:.1f} ± {p['u_x0']:.1f} px ({p['n']} img)" + (' SATURÉ' if p['sature'] else ''))
+            r['position'].set(f"Position : {p['x0']:.1f} ± {p['u_x0']:.1f} px ({p['n']} img)" + (' SATURÉ' if p['sature'] else '') + (' (incertitude élargie)' if p.get('elargie') else ''))
         out=calibration.calibrer(pts)
         c=out['calib']
         session.mkdir(parents=True,exist_ok=True); c.sauver(session/'calibration_spectro.json')
@@ -714,8 +714,15 @@ def load_calibration():
         status.set(f'Calibration chargée : {path}')
     except Exception as e: messagebox.showerror('Calibration',f'Fichier illisible : {e}')
 
+tolerant=tk.BooleanVar(value=True)
+def appliquer_mode(*_):
+    if SPECTRO_ERREUR is None: CFG.MODE_TOLERANT=bool(tolerant.get())
+tolerant.trace_add('write',appliquer_mode); appliquer_mode()
 for _ in range(3): add_laser()
 button(left,'+ Ajouter un laser',add_laser).pack(fill='x',pady=5)
+tk.Checkbutton(left,text='Mode tolérant : accepter raies saturées, larges ou au bord (incertitude élargie) et flancs de filtre étalés',
+               variable=tolerant,bg=PANEL,fg=TEXT,activebackground=PANEL,activeforeground=TEXT,selectcolor=PANEL2,
+               wraplength=300,justify='left',anchor='w').pack(fill='x',pady=(2,4))
 button(left,'Exporter les données laser',export_laser_inputs).pack(fill='x',pady=3)
 button(left,'Lancer la calibration',run_calibration,accent=True).pack(fill='x',pady=5)
 button(left,'Sauvegarder la calibration',save_calibration).pack(fill='x',pady=3)
@@ -783,7 +790,7 @@ def compose_summary():
     if r is None: return txt+'\nTraitement | non exécuté ; paramètres proposés ci-dessus.'
     roi='bande centrale (25 à 75 % de la hauteur)' if p['roi'] is None else f"lignes {p['roi'][0]} à {p['roi'][1] or 'fin'}"
     lignes=[txt,f"Traitement | lecture {p['lecture']}, zone utile : {roi}, noir {'soustrait' if p['noir'] else 'non soustrait'}, type {p['type']}, "
-                f"seuil {p['seuil']:g} %, lissage {CFG.LISSAGE} px, {CFG.N_MC} tirages Monte Carlo, dérive supposée {CFG.SIG_DERIVE_PX:g} px",
+                f"seuil {p['seuil']:g} %, lissage {CFG.LISSAGE} px, {CFG.N_MC} tirages Monte Carlo, dérive supposée {CFG.SIG_DERIVE_PX:g} px, mode {'tolérant' if CFG.MODE_TOLERANT else 'strict'}",
             traitement.textes(r)['resume']]+r['avertissements']+state['notes']
     return '\n'.join(lignes)
 def refresh_analysis(event=None):
@@ -796,8 +803,11 @@ def draw_intensity(event=None):
     if r is None: xy_plot(int_plot,[],message='Graphique du spectre\nEn attente du traitement'); return
     x=r['lam_nm'] if r['calibre'] else r['x']; o=np.argsort(x)
     ser=[dict(x=x[o],y=r['ref']['I'][o,c],color=CANAUX[c],width=1.5) for c in range(3)]+[dict(x=x[o],y=r['fil']['I'][o,c],color=CANAUX[c],width=1,dash=(4,3)) for c in range(3)]
-    xy_plot(int_plot,ser,'Longueur d’onde (nm)' if r['calibre'] else 'Position x (pixels)','Intensité (u.a., 1 = pleine échelle)',ylim=(0,1.05),
-            shades=[(x[o],r['ref']['sat'].any(axis=1)[o],'#2A2A33')],hlines=[dict(y=CFG.SEUIL_SAT,color=VOYANT['rouge'],label='saturation')],
+    ymax=max((float(np.nanmax(s['y'])) for s in ser if np.isfinite(s['y']).any()),default=1.0)
+    top=min(1.05,max(1.08*ymax,1e-3))                  # l'axe s'ajuste au maximum des courbes (1 = pleine échelle au plus)
+    xy_plot(int_plot,ser,'Longueur d’onde (nm)' if r['calibre'] else 'Position x (pixels)','Intensité (u.a., 1 = pleine échelle)',ylim=(0,top),
+            shades=[(x[o],r['ref']['sat'].any(axis=1)[o],'#2A2A33')],
+            hlines=[dict(y=CFG.SEUIL_SAT,color=VOYANT['rouge'],label='saturation')] if CFG.SEUIL_SAT<=top else [],   # seuil tracé seulement s'il est dans l'axe
             legend=[('R',CANAUX[0],None),('V',CANAUX[1],None),('B',CANAUX[2],None),('sans filtre',TEXT,None),('avec filtre',TEXT,(4,3))])
 def draw_transmission(event=None):
     """Graphique T(λ) avec bande d'incertitude, niveau de coupure et coupures (barre horizontale : ± 2 σ)."""

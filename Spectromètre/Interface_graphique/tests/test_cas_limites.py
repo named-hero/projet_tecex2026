@@ -31,7 +31,7 @@ print("--- laser sature ignore")
 sat = pt("sat", 620.0, gain=2.5)
 print(" ", sat["avertissements"], sat["sature"])
 r = calibration.calibrer(P + [sat]); print(" ", len(r["calib"].points), "lasers utilises;", [a for a in r["avertissements"] if "sat" in a])
-assert len(r["calib"].points) == 5
+assert len(r["calib"].points) == (6 if C.MODE_TOLERANT else 5)
 print("--- laser eteint (pas de raie)")
 f = os.path.join(tmp, "noir.dng"); synth.ecrire_dng(synth._bayer(np.zeros((W, 3)), H, W, rng), f)
 try: calibration.point_laser([f], 600.0, 0.3, nom="eteint"); raise SystemExit("devrait echouer")

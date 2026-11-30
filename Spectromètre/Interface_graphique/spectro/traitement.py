@@ -16,7 +16,12 @@ def transmission(ref, fil):
     Un canal est valide dans une colonne si ni la reference ni l'image avec filtre ne sont saturees et si la reference
     depasse max(SEUIL_BAS, 5 sigma). Colonne sans canal valide : NaN."""
     i0, s0, i1, s1 = ref["I"], ref["sigma"], fil["I"], fil["sigma"]
-    seuil = np.maximum(C.SEUIL_BAS, 5 * s0)
+    seuil_bas = C.SEUIL_BAS
+    if C.MODE_TOLERANT and i0.max() < C.CIBLE_MIN:
+        # reference faible (pic sous 30 % de la pleine echelle) : le seuil absolu exclurait la moitie du spectre ;
+        # il est ramene a l'echelle du signal (inchange si la reference est correcte). Le plancher 5 sigma reste applique.
+        seuil_bas = max(C.SEUIL_BAS * float(i0.max()) / C.CIBLE_MIN, 1e-4)
+    seuil = np.maximum(seuil_bas, 5 * s0)
     ok = (~ref["sat"]) & (~fil["sat"]) & (i0 > seuil)
     d = np.where(ok, i0, 1.0)
     tc = np.where(ok, i1 / d, 0.0)
@@ -46,31 +51,52 @@ def _fenetre(x):
     return max(3, int(round(C.LISSAGE / max(pas, 1e-9))))
 
 
-def _croisements(T, n, fraction=0.5):
+def _croisements_f(T, n, fraction=0.5, facteurs=(3,), tolerant=False):
     """Points ou la transmission lissee traverse le niveau (fond + fraction * (plateau - fond)).
-    Retourne niveau, plateau (95e centile), fond (5e centile) et la liste (indice fractionnaire, sens : +1 montant en indice).
-    Un croisement est garde si T change d'au moins la moitie de l'amplitude sur +-3n colonnes."""
+    Retourne niveau, plateau (95e centile), fond (5e centile) et la liste (indice fractionnaire, sens, facteur de fenetre).
+    Un croisement est garde si T change d'au moins la moitie de l'amplitude sur +-f*n colonnes pour au moins un facteur f
+    de la liste (mode strict : f = 3 seulement ; mode tolerant : f plus grands pour les flancs etales).
+    L'amplitude minimale est 0,1 (mode strict) ; en mode tolerant elle est ramenee a 10 fois le bruit de T (au plus 0,1),
+    car une lampe faible donne un plateau de transmission faible."""
     Ts = _lisser(T, n)
     fin = np.isfinite(Ts)
     if fin.sum() < 10:
         return np.nan, np.nan, np.nan, []
     hi, lo = np.percentile(Ts[fin], 95), np.percentile(Ts[fin], 5)
     amp, niv = hi - lo, lo + fraction * (hi - lo)
-    if amp < 0.1:
+    amp_min = 0.1
+    if tolerant:
+        dif = (T - Ts)[np.isfinite(T) & fin]
+        s_hf = 1.4826 * float(np.median(np.abs(dif - np.median(dif)))) if len(dif) > 10 else 0.0
+        amp_min = min(0.1, max(0.005, 10 * s_hf))
+    if amp < amp_min:
         return niv, hi, lo, []
     d = Ts - niv
     cond = np.isfinite(d[:-1]) & np.isfinite(d[1:]) & (d[:-1] * d[1:] <= 0) & (Ts[:-1] != Ts[1:])
-    K, res = 3 * n, []
+    res = []
     for i in np.where(cond)[0]:
-        a, b = Ts[max(0, i - K)], Ts[min(len(Ts) - 1, i + 1 + K)]
-        if np.isfinite(a) and np.isfinite(b) and abs(b - a) >= 0.5 * amp:
-            xc = i + (niv - Ts[i]) / (Ts[i + 1] - Ts[i])
-            sens = int(np.sign(Ts[i + 1] - Ts[i]))
-            if res and abs(xc - res[-1][0]) < 2 * K and sens == res[-1][1]:
-                res[-1] = ((res[-1][0] + xc) / 2, sens)           # fusionne les croisements voisins (bruit)
-            else:
-                res.append((xc, sens))
+        fpass = None
+        for f in facteurs:
+            K = f * n
+            a, b = Ts[max(0, i - K)], Ts[min(len(Ts) - 1, i + 1 + K)]
+            if np.isfinite(a) and np.isfinite(b) and abs(b - a) >= 0.5 * amp:
+                fpass = f
+                break
+        if fpass is None:
+            continue
+        xc = i + (niv - Ts[i]) / (Ts[i + 1] - Ts[i])
+        sens = int(np.sign(Ts[i + 1] - Ts[i]))
+        if res and abs(xc - res[-1][0]) < 2 * max(fpass, res[-1][2]) * n and sens == res[-1][1]:
+            res[-1] = ((res[-1][0] + xc) / 2, sens, max(fpass, res[-1][2]))      # fusionne les croisements voisins (bruit)
+        else:
+            res.append((xc, sens, fpass))
     return niv, hi, lo, res
+
+
+def _croisements(T, n, fraction=0.5, facteur=3):
+    """Version d'origine (mode strict) : liste de (indice fractionnaire, sens)."""
+    niv, hi, lo, res = _croisements_f(T, n, fraction, (facteur,), False)
+    return niv, hi, lo, [(xc, sens) for xc, sens, _ in res]
 
 
 def _x_de_indice(x, idx):
@@ -78,19 +104,47 @@ def _x_de_indice(x, idx):
 
 
 # ---------------------------------------------------------------- coupures
+def _largeur_flanc(T, n, x, calib, ic, sens, lo, hi):
+    """Largeur de la transition 10 % a 90 % de l'amplitude autour d'un croisement : (pixels, nm). Mesure de la resolution
+    spectrale effective : un filtre a couches minces a un flanc de quelques nm ; un flanc plus large vient du montage."""
+    Ts = _lisser(T, n)
+    amp = hi - lo
+    if not np.isfinite(amp) or amp <= 0:
+        return float("nan"), float("nan")
+    i = int(round(ic))
+    def chercher(niveau, direction):
+        j = i
+        while 0 <= j < len(Ts) and abs(j - i) < 60 * n:
+            if np.isfinite(Ts[j]) and ((Ts[j] - niveau) * direction * sens >= 0):
+                return j
+            j += direction
+        return None
+    # sens = +1 : T monte avec l'indice, donc 10 % est avant (indices plus petits), 90 % apres
+    j10 = chercher(lo + 0.1 * amp, -1) if sens > 0 else chercher(lo + 0.1 * amp, +1)
+    j90 = chercher(lo + 0.9 * amp, +1) if sens > 0 else chercher(lo + 0.9 * amp, -1)
+    if j10 is None or j90 is None:
+        return float("nan"), float("nan")
+    xa, xb = _x_de_indice(x, j10), _x_de_indice(x, j90)
+    return float(abs(xb - xa)), float(abs(calib.lam_de_x(xb) - calib.lam_de_x(xa)))
+
+
 def coupures(T, sT, x, calib, fraction=0.5, n_mc=C.N_MC, rng=None):
     """Longueurs d'onde de coupure et incertitudes. Monte Carlo : bruit de T, parametres de calibration (covariance),
     deplacement du spectre entre les deux images (SIG_DERIVE_PX). Les tirages sont gardes pour calculer la largeur
     (les erreurs de calibration et de derive sont communes aux deux bords, donc correlees)."""
     rng = np.random.default_rng(2026) if rng is None else rng
     n = _fenetre(x)
-    niv, hi, lo, cr = _croisements(T, n, fraction)
+    facs = ((3,) + tuple(C.FLANC_FACTEURS)) if C.MODE_TOLERANT else (3,)
+    niv, hi, lo, cr = _croisements_f(T, n, fraction, facs, C.MODE_TOLERANT)
     sortie = []
-    for ic, sens in cr:
+    for ic, sens, facteur in cr:
         xp = _x_de_indice(x, ic)
         lam = float(calib.lam_de_x(xp))
         pente = float(calib.lam_de_x(xp + 1) - calib.lam_de_x(xp - 1))
-        sortie.append(dict(x_px=xp, indice=ic, lambda_nm=lam, type="montante" if sens * pente > 0 else "descendante"))
+        c = dict(x_px=xp, indice=ic, lambda_nm=lam, type="montante" if sens * pente > 0 else "descendante",
+                 facteur_fenetre=facteur, flancs_etales=bool(facteur != 3))
+        c["flanc_10_90_px"], c["flanc_10_90_nm"] = _largeur_flanc(T, n, x, calib, ic, sens, lo, hi)
+        sortie.append(c)
     if not sortie:
         return sortie, niv, hi, lo, np.empty((0, 0))
     fin = np.isfinite(T)
@@ -100,9 +154,9 @@ def coupures(T, sT, x, calib, fraction=0.5, n_mc=C.N_MC, rng=None):
         Tj[fin] = T[fin] + sT[fin] * rng.standard_normal(fin.sum())
         cj = calib.tirer(rng)
         derive = C.SIG_DERIVE_PX * rng.standard_normal()
-        _, _, _, crj = _croisements(Tj, n, fraction)
+        _, _, _, crj = _croisements_f(Tj, n, fraction, facs, C.MODE_TOLERANT)
         for j, c in enumerate(sortie):
-            proches = [(abs(i - c["indice"]), i) for i, s in crj if abs(i - c["indice"]) < 30 * n]
+            proches = [(abs(i - c["indice"]), i) for i, s, _f in crj if abs(i - c["indice"]) < 30 * n]
             if proches:
                 tir[k, j] = float(cj.lam_de_x(_x_de_indice(x, min(proches)[1]) + derive))
     for j, c in enumerate(sortie):
@@ -165,6 +219,13 @@ def analyser(ref, fil, calib, type_filtre="Inconnu", seuil_pct=50.0, n_mc=C.N_MC
         avert.append(f"{inutilisables} colonnes sur {len(T)} sans canal utilisable (saturation ou signal trop faible).")
     if not cp:
         avert.append("Aucune coupure détectée (amplitude de transmission trop faible ou colonnes inutilisables).")
+    if any(c.get("flancs_etales") for c in cp):
+        w = [c["flanc_10_90_nm"] for c in cp if np.isfinite(c.get("flanc_10_90_nm", np.nan))]
+        avert.append("Flancs étalés (transition de 10 à 90 % sur " + (f"{np.mean(w):.0f} nm" if w else "n/d")
+                     + ") : coupures détectées avec une fenêtre de validation élargie (mode tolérant). La résolution spectrale du "
+                       "montage limite la précision des coupures.")
+    if C.MODE_TOLERANT and ref["I"].max() < C.CIBLE_MIN:
+        avert.append(f"Référence faible (maximum {ref['I'].max():.3f} de la pleine échelle) : seuil d'intensité ramené à l'échelle du signal.")
     if any(c["extrapolation"] for c in cp):
         avert.append("Une coupure est hors de la plage des lasers : la calibration y est extrapolée.")
     if calib.nom == "physique" and calib.cov is None:

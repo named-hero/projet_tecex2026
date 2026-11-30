@@ -1,4 +1,5 @@
 nom,fichier_spectre,lambda_nm,u_lambda_nm,commentaire
+CPS405 Thorlabs,,405.00,2.89,fiche Thorlabs CPS405 : 400 a 410 nm (typique 405 nm) ; u = 10 / (2 racine 3) pour une loi uniforme
 CPS532 Thorlabs,,532.10,0.38,pas de spectre texte dans le dossier : valeur deja utilisee dans traitement_M4.py
 532 pile,532nm Laser (battery powered).txt,,,etiquette 532 mais mesure environ 540 nm
 555 pile,555nm laser (battery powered).txt,,,

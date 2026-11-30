@@ -13,41 +13,69 @@ import numpy as np
 
 from . import config as C
 from . import derive, lecture, modele
-from .raie import trouver_raie
+from .raie import trouver_raie, trouver_raie_large
 
 
 # ---------------------------------------------------------------- position d'un laser
 def point_laser(sources, lam_nm, u_lam_nm=None, nom="", noir=None, roi_y=None):
-    """sources : N chemins (DNG de preference) d'un meme laser. Retourne un dictionnaire (un point de calibration)."""
+    """sources : N chemins (DNG de preference) d'un meme laser. Retourne un dictionnaire (un point de calibration).
+    Mode tolerant (config.MODE_TOLERANT) : une raie saturee, large ou au bord du capteur est conservee (position par
+    centroide) avec une incertitude elargie ; une raie conforme est traitee exactement comme en mode strict."""
     avert = []
     if u_lam_nm is None or not u_lam_nm > 0:
         u_lam_nm = C.U_LAM_DEFAUT_NM
         avert.append(f"u(λ) absente : {C.U_LAM_DEFAUT_NM:g} nm par défaut (une étiquette de laser est peu fiable).")
     x0s, ufits, fwhms, sature, utiles, largeur = [], [], [], False, None, None
+    motifs, sat_larg = [], 0.0
     for k, s in enumerate(sources, 1):
         p = lecture.profil_image(s, roi_y, noir)
         if largeur is not None and p["largeur_px"] != largeur:
             raise ValueError("les images d'un même laser n'ont pas la même largeur")
         largeur = p["largeur_px"]
-        if p["n_sat"].sum() > 0 or p["pic"].max() > C.SEUIL_SAT:
+        sat_img = bool(p["n_sat"].sum() > 0 or p["pic"].max() > C.SEUIL_SAT)
+        if sat_img:
             sature = True
+            if C.MODE_TOLERANT:
+                dx = float(np.median(np.diff(p["x"])))
+                sat_larg = max(sat_larg, float(p["sat"].any(axis=1).sum()) * dx)     # largeur cumulee des colonnes saturees (px)
         I, utiles = lecture.combiner_canaux(p["I"])
         r = trouver_raie(p["x"], I)
-        if r["ok"] and not r["au_bord"]:
+        propre = bool(r["ok"] and not r["au_bord"])
+        if propre and C.MODE_TOLERANT and r["fwhm"] > C.FWHM_LARGE_FRAC * largeur:
+            propre = False                                                           # raie large : centroide plutot que gaussienne
+        if propre:
             x0s.append(r["centre"]); ufits.append(r["u_fit"]); fwhms.append(r["fwhm"])
+        elif C.MODE_TOLERANT:
+            rt = trouver_raie_large(p["x"], I)
+            if rt["ok"]:
+                motif = "au bord du capteur" if (r["au_bord"] or rt["au_bord"]) else "large"
+                x0s.append(rt["centre"]); ufits.append(0.0); fwhms.append(rt["fwhm"]); motifs.append(motif)
+                avert.append(f"image {k} : raie {motif}, position par centroïde (incertitude élargie).")
+            else:
+                avert.append(f"image {k} ignorée : {rt['message']}")
         else:
             avert.append(f"image {k} ignorée : " + ("raie au bord du capteur" if r["ok"] else r["message"]))
     if not x0s:
         raise ValueError(f"{nom or 'laser'} : raie introuvable (laser allumé ? dans le champ ? signal assez fort ?)")
     if sature:
-        avert.append("raie saturée : la position est biaisée, réduire l'exposition et recommencer.")
+        avert.append("raie saturée : la position est biaisée, réduire l'exposition et recommencer."
+                     + (" Conservée en mode tolérant, avec une incertitude élargie." if C.MODE_TOLERANT else ""))
     xs = np.array(x0s)
     n = len(xs)
     s_x = float(xs.std(ddof=1)) if n >= 2 else float("nan")
     u_A = s_x / np.sqrt(n) if n >= 2 else float(np.mean(ufits))
-    return dict(nom=nom, lam=float(lam_nm), ulam=float(u_lam_nm), x0=float(xs.mean()), u_x0=float(np.hypot(u_A, C.SIG_SYS_PX)),
+    u_x0 = float(np.hypot(u_A, C.SIG_SYS_PX))
+    u_forme = u_sat = 0.0
+    if C.MODE_TOLERANT:
+        if motifs:                       # raie large : 25 % de la largeur, ou la dispersion observee entre images si elle est plus grande
+            u_forme = max(C.FRAC_FWHM_RAIE_LARGE * float(np.mean(fwhms)), s_x if n >= 2 else 0.0)
+        if sature:
+            u_sat = sat_larg / (2 * np.sqrt(3))     # le sommet ecrete est connu a la largeur de la zone saturee pres (loi uniforme)
+        u_x0 = float(np.hypot(u_x0, np.hypot(u_forme, u_sat)))
+    return dict(nom=nom, lam=float(lam_nm), ulam=float(u_lam_nm), x0=float(xs.mean()), u_x0=u_x0,
                 u_A=float(u_A), s=s_x, n=n, n_demandees=len(sources), x0_images=xs.tolist(), largeur_px=int(largeur),
-                sature=bool(sature), fwhm_px=float(np.mean(fwhms)), canaux=[int(c) for c in utiles], avertissements=avert)
+                sature=bool(sature), fwhm_px=float(np.mean(fwhms)), canaux=[int(c) for c in utiles], avertissements=avert,
+                elargie=bool(motifs or (C.MODE_TOLERANT and sature)), u_forme=float(u_forme), u_sat=float(u_sat))
 
 
 # ---------------------------------------------------------------- calibration
@@ -180,12 +208,14 @@ def calibrer(points):
         premier = g[0]
         for p in g:
             avert += [f"{p['nom'] or 'laser'} : {a}" for a in p["avertissements"]]
-        if premier["sature"]:
+        if premier["sature"] and not C.MODE_TOLERANT:
             avert.append(f"{premier['nom'] or 'laser'} : ignoré (saturation).")
             continue
+        if premier["sature"]:
+            avert.append(f"{premier['nom'] or 'laser'} : saturé, conservé avec une incertitude de position élargie ({premier['u_x0']:.0f} px).")
         utilises.append(premier)
         for autre in g[1:]:
-            if not autre["sature"]:
+            if not autre["sature"] or C.MODE_TOLERANT:
                 derives.append(derive.controler(_adapter_derive(premier), _adapter_derive(autre)))
     if not utilises:
         raise ValueError("aucun laser utilisable (tous saturés ou introuvables)")

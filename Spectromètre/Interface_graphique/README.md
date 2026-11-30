@@ -96,6 +96,17 @@ Une calibration n'est valable que pour le mode capteur utilisé : le pas de pixe
 
 **Incertitudes.** Monte Carlo (300 tirages) : bruit sur T, covariance des paramètres de calibration (tirages conjoints, ce qui donne l'incertitude sur la largeur), et déplacement du spectre entre l'image sans filtre et l'image avec filtre (1 px).
 
+## Mode tolérant
+
+L'interface propose un mode tolérant (case à cocher dans l'onglet Calibration, `MODE_TOLERANT` dans `spectro/config.py`, actif par défaut). Il sert quand les images sont hors des conditions prévues (raies saturées, larges ou au bord du capteur, flancs de filtre étalés, lampe faible). Sur des images conformes, le résultat est identique au mode strict (vérifié sur tous les tests). Le mode tolérant n'intervient que lorsqu'une image sort des conditions :
+
+1. **Raie large ou au bord du capteur** : position par centroïde plutôt que par ajustement gaussien. L'incertitude de position ajoute 25 % de la largeur à mi-hauteur (`FRAC_FWHM_RAIE_LARGE`, hypothèse calée sur la dispersion observée entre images) ou la dispersion entre images si elle est plus grande.
+2. **Raie saturée** : conservée, avec une incertitude supplémentaire égale à la largeur des colonnes saturées divisée par 2√3 (loi uniforme).
+3. **Référence faible** : le seuil d'intensité minimale est ramené à l'échelle du maximum de la référence.
+4. **Flancs étalés** : le croisement du seuil est validé sur une fenêtre élargie (`FLANC_FACTEURS`). La largeur de transition de 10 à 90 % est reportée en nm : elle mesure la résolution spectrale réelle du montage.
+
+L'incertitude annoncée est alors plus grande, par construction. Elle est propagée par le Monte Carlo existant (les coupures sont des croisements de T, la calibration n'intervient que pour convertir x en λ).
+
 ## Hypothèses à confirmer (`spectro/config.py`)
 
 | Constante | Valeur | Origine |
@@ -104,6 +115,7 @@ Une calibration n'est valable que pour le mode capteur utilisé : le pas de pixe
 | `SIG_SYS_PX` | 0,5 px | incertitude systématique sur la position d'une raie (estimée) |
 | `SIG_REF_NM` | 0,3 nm | incertitude du spectromètre de référence (estimée) |
 | `SIG_DERIVE_PX` | 1,0 px | déplacement du spectre entre sans filtre et avec filtre (estimé) |
+| `FRAC_FWHM_RAIE_LARGE` | 0,25 | part de la largeur d'une raie large comptée en incertitude de position (mode tolérant, estimé) |
 
 Ces valeurs sont des estimations à justifier ou à remplacer par des mesures.
 
@@ -121,6 +133,6 @@ Les tests utilisent des images synthétiques et un faux `rpicam-still` (dossier 
 ## Limites connues
 
 - L'acquisition DNG et les options ajoutées à `rpicam-still` (`--denoise`, `--mode`, `--hflip`, etc.) sont testées avec un faux `rpicam-still`, pas encore sur le Raspberry Pi réel.
-- Le calcul est validé sur images synthétiques (sept lasers retrouvés à 0,05 nm, coupures de test retrouvées dans leur incertitude), pas encore sur des mesures réelles.
+- Le calcul est validé sur images synthétiques (sept lasers retrouvés à 0,05 nm, coupures de test retrouvées dans leur incertitude). Les mesures réelles du 30 novembre (lasers 405 et 532 nm saturés ou larges, lampe faible) sont traitées en mode tolérant, avec une incertitude de ± 10 à 20 nm sur les coupures.
 - Les quatre hypothèses du tableau ci-dessus sont à confirmer.
 - L'affichage des boutons (Label au lieu de `tk.Button`, pour que les couleurs soient respectées sous macOS) peut varier selon la plateforme.

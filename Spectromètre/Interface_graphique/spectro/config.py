@@ -45,3 +45,13 @@ SEUIL_NOIR_MAX = 0.10       # un noir dont le profil depasse 10 % contient proba
 # ---------------- Traitement ----------------
 LISSAGE = 9                 # colonnes de la moyenne glissante avant la recherche des coupures
 N_MC = 300                  # tirages Monte Carlo pour l'incertitude sur les coupures
+
+# ---------------- Mode tolerant (images imparfaites) ----------------
+# Principe : le calcul d'origine est tente d'abord ; le mode tolerant n'intervient que si l'image est hors des conditions
+# prevues (raie saturee, large ou au bord du capteur ; reference faible ; flancs de filtre etales). Sur des images
+# conformes, les resultats sont donc identiques a ceux du mode strict.
+MODE_TOLERANT = True
+FWHM_LARGE_FRAC = 0.03       # raie plus large que 3 % de la largeur de l'image : position par centroide, incertitude elargie
+FRAC_FWHM_RAIE_LARGE = 0.25  # incertitude de position d'une raie large = 25 % de sa largeur a mi-hauteur
+                             # (HYPOTHESE calee sur la dispersion observee entre captures le 30 novembre : 16 a 25 %)
+FLANC_FACTEURS = (6, 12, 24, 48)   # fenetres de validation d'un croisement essayees ensuite (multiples de la fenetre de lissage)

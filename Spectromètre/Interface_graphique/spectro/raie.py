@@ -81,3 +81,39 @@ def courbe_ajustee(res, x):
     if not res.get("ok") and "params" not in res:
         return None
     return _gauss(np.asarray(x, float), *res["params"])
+
+
+def trouver_raie_large(x, y, snr_min=5.0):
+    """Position d'une raie large, saturee ou coupee par le bord, par centroide (mode tolerant).
+    Fond : mediane des 20 % de valeurs les plus basses. Zone : colonnes contigues au-dessus de la mi-hauteur du pic lisse.
+    Retourne dict(ok, message, centre, fwhm, au_bord, amplitude, fond) ; ne donne pas d'incertitude (voir calibration.point_laser)."""
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    o = np.argsort(x)
+    x, y = x[o], y[o]
+    n = len(x)
+    if n < 10:
+        return dict(ok=False, message="trop peu de points", centre=np.nan, fwhm=np.nan, au_bord=False, amplitude=np.nan, fond=np.nan)
+    k = max(5, n // 50)
+    ys = np.convolve(y, np.ones(k) / k, mode="same")
+    fond = float(np.median(np.sort(ys)[:max(5, n // 5)]))
+    i0 = int(np.argmax(ys))
+    h = float(ys[i0] - fond)
+    bruit = float(1.4826 * np.median(np.abs(y - ys))) or 1e-12
+    if h <= 0 or h / bruit < snr_min:
+        return dict(ok=False, message="raie trop faible (rapport signal/bruit < %.0f)" % snr_min, centre=np.nan, fwhm=np.nan,
+                    au_bord=False, amplitude=h, fond=fond)
+    demi = fond + h / 2
+    g = i0
+    while g > 0 and ys[g] > demi:
+        g -= 1
+    d = i0
+    while d < n - 1 and ys[d] > demi:
+        d += 1
+    zone = slice(g + 1, d)
+    w = np.clip(ys[zone] - fond, 0, None)
+    if w.sum() <= 0:
+        return dict(ok=False, message="zone de la raie vide", centre=np.nan, fwhm=np.nan, au_bord=False, amplitude=h, fond=fond)
+    centre = float(np.sum(x[zone] * w) / np.sum(w))
+    return dict(ok=True, message="ok", centre=centre, fwhm=float(x[d] - x[g]), au_bord=bool(g == 0 or d == n - 1),
+                amplitude=h, fond=fond)
